@@ -358,12 +358,16 @@ jobs:
         with:
           name: candidate
 
+      # One folder per artifact (results/result-check, results/result-canary,
+      # results/result-<site>): check-fleet and sync-site both write
+      # <slug>.json, so merging them into one folder let whichever artifact
+      # unpacked last overwrite the other. loadResults reads the folders
+      # recursively and keeps the sync phase over the check phase.
       - uses: actions/download-artifact@v8
         continue-on-error: true
         with:
           pattern: result-*
           path: results
-          merge-multiple: true
 
       - name: Per-site report
         id: report
