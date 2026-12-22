@@ -1,0 +1,273 @@
+# Vendor the provider catalog stackql.io publishes into this repo through a
+# reviewed PR, and post the PR to the menu-sync-prs Slack channel.
+#
+# Every site builds its Providers menu from catalog/providers.json (index.js,
+# VENDORED_CATALOG). Every night, on a repository_dispatch of type
+# catalog-updated (for the stackql.io deploy to send) and on demand, this
+# workflow fetches https://stackql.io/providers.json and compares it with
+# the vendored copy, ignoring the `generated` stamp. When they differ:
+#
+#   detect     shape check and the change list (scripts/menu-sync/
+#              vendor-diff.mjs), with a probe of every added provider's site
+#   preflight  the typesafe site, built with this checkout as its shared
+#              config and the candidate as its vendored catalog, must render
+#              exactly the candidate's menu
+#   pr         commit the candidate to branch menu-sync/vendor, open the PR
+#              (or update the open one) with the change list as a task list
+#              to check off, and post the PR link and the list to Slack
+#
+# Merging the PR pushes catalog/providers.json to main, which starts
+# menu-sync: it redeploys the sites still on the old menu and ticks each
+# site in the PR's rollout list as its live menu verifies.
+#
+# One upstream catalog is proposed once: an open PR that already carries it
+# is left alone, and a PR closed without merging is taken as the decision
+# not to vendor that catalog (the next upstream change opens a new PR).
+#
+# Secret: SLACK_MENU_SYNC_WEBHOOK_URL, the Slack incoming webhook of the
+# menu-sync-prs channel; without it the PR is still opened. GITHUB_TOKEN
+# opens the PR, so Settings > Actions > General > "Allow GitHub Actions to
+# create and approve pull requests" must stay on.
+
+name: menu-vendor
+
+on:
+  schedule:
+    - cron: '7 3 * * *'
+  repository_dispatch:
+    types: [catalog-updated]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Report the change list only: no branch, no PR, no Slack message'
+        type: boolean
+        default: false
+      catalog_url:
+        description: 'Catalog URL override, for testing the gates (implies dry run); default https://stackql.io/providers.json'
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: menu-vendor
+  cancel-in-progress: false
+
+env:
+  CATALOG_URL: ${{ inputs.catalog_url || 'https://stackql.io/providers.json' }}
+  BRANCH: menu-sync/vendor
+
+jobs:
+  detect:
+    name: detect
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      changed: ${{ steps.diff.outputs.changed }}
+      hash: ${{ steps.diff.outputs.hash }}
+      title: ${{ steps.diff.outputs.title }}
+      summary: ${{ steps.diff.outputs.summary }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Fetch the upstream catalog
+        run: |
+          sep='?'
+          case "$CATALOG_URL" in *\?*) sep='&' ;; esac
+          curl -fsSL --retry 3 --retry-delay 5 \
+            -H 'Cache-Control: no-cache' -H 'Pragma: no-cache' -H 'Accept: application/json' \
+            -o candidate.json "${CATALOG_URL}${sep}cb=$(date +%s)"
+          echo "upstream catalog from $CATALOG_URL, generated $(node -e 'console.log(JSON.parse(require("node:fs").readFileSync("candidate.json", "utf8")).generated || "n/a")')"
+
+      # Exit 2 (a red run) when the upstream catalog fails the shape every
+      # build relies on: nothing is proposed from a broken publish.
+      - name: Compare with the vendored copy
+        id: diff
+        run: |
+          node scripts/menu-sync/vendor-diff.mjs catalog/providers.json candidate.json \
+            --manual catalog/manual-deploys.json --probe --md summary.md --json diff.json
+
+      - name: Job summary
+        if: steps.diff.outputs.changed == 'true'
+        run: |
+          {
+            echo "## menu-vendor: ${{ steps.diff.outputs.title }}"
+            echo
+            cat summary.md
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v7
+        if: steps.diff.outputs.changed == 'true'
+        with:
+          name: candidate
+          path: candidate.json
+          retention-days: 14
+
+  preflight:
+    name: preflight build
+    needs: detect
+    if: ${{ needs.detect.outputs.changed == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: chrome
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: candidate
+
+      - name: Clone the fixture site
+        run: git clone --depth 1 --branch main https://github.com/stackql-registry/stackql-provider-typesafe.git site
+
+      # What `yarn vendor-config` does in a real build, with this checkout in
+      # place of a fresh clone of main and the candidate as its vendored
+      # catalog: the build reads it the way every site will after the merge.
+      - name: Vendor this checkout, with the candidate catalog, as the site's shared config
+        run: |
+          rm -rf site/website/.shared-config
+          rsync -a --exclude .git chrome/ site/website/.shared-config/
+          cp candidate.json site/website/.shared-config/catalog/providers.json
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: yarn
+          cache-dependency-path: site/website/yarn.lock
+
+      - name: Install the site's dependencies
+        run: yarn install --frozen-lockfile
+        working-directory: site/website
+
+      # `docusaurus build` directly: `yarn build` would run the site's
+      # prebuild hook and re-vendor main over this checkout.
+      - name: Build from the vendored candidate
+        run: |
+          unset STACKQL_PROVIDER_CATALOG
+          yarn docusaurus build 2>&1 | tee build.log
+          grep -F "provider catalog from $GITHUB_WORKSPACE/site/website/.shared-config/catalog/providers.json" build.log
+        working-directory: site/website
+
+      - name: The built menu must match the candidate
+        run: node chrome/scripts/menu-sync/compare.mjs candidate.json site/website/build/index.html
+
+  pr:
+    name: open or update the PR
+    needs: [detect, preflight]
+    if: ${{ needs.detect.outputs.changed == 'true' && needs.preflight.result == 'success' && !inputs.dry_run && !inputs.catalog_url }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HASH: ${{ needs.detect.outputs.hash }}
+      TITLE: ${{ needs.detect.outputs.title }}
+      SUMMARY: ${{ needs.detect.outputs.summary }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: candidate
+
+      # action: create (no open PR), update (an open PR carries an older
+      # upstream catalog) or none (an open PR already carries this one, or
+      # a PR that carried it was closed without merging).
+      - name: Find the vendor PRs
+        id: prs
+        run: |
+          gh pr list --repo "$GITHUB_REPOSITORY" --head "$BRANCH" --state all --limit 50 \
+            --json number,url,state,body > prs.json
+          node -e '
+            const fs = require("node:fs");
+            const prs = JSON.parse(fs.readFileSync("prs.json", "utf8"));
+            const hashOf = (pr) => ((pr.body || "").match(/<!-- menu-vendor:hash:([0-9a-f]{64}) -->/) || [])[1];
+            const hash = process.env.HASH;
+            const open = prs.find((pr) => pr.state === "OPEN");
+            const declined = prs.find((pr) => pr.state === "CLOSED" && hashOf(pr) === hash);
+            let action = "create";
+            if (open && hashOf(open) === hash) action = "none";
+            else if (declined) action = "none";
+            else if (open) action = "update";
+            const out = [`action=${action}`, `number=${open ? open.number : ""}`, `url=${open ? open.url : ""}`];
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, out.join("\n") + "\n");
+            if (open && action === "none") console.log(`#${open.number} already proposes this catalog`);
+            else if (declined) console.log(`#${declined.number} proposed this catalog and was closed without merging; not proposing it again`);
+            else console.log(`action ${action}${open ? ` on #${open.number}` : ""}`);
+          '
+
+      - name: Write the PR body
+        if: steps.prs.outputs.action != 'none'
+        run: |
+          node scripts/menu-sync/vendor-diff.mjs catalog/providers.json candidate.json \
+            --manual catalog/manual-deploys.json --probe --md body.md --json diff.json \
+            --run-url "$RUN_URL" --preflight "$RUN_URL"
+          if [ "$(node -e 'console.log(JSON.parse(require("node:fs").readFileSync("diff.json", "utf8")).hash)')" != "$HASH" ]; then
+            echo "::error::the upstream catalog changed between the detect and pr jobs; the next run picks it up"
+            exit 1
+          fi
+
+      - name: Commit the candidate to the vendor branch
+        if: steps.prs.outputs.action != 'none'
+        run: |
+          node --input-type=module -e '
+            import fs from "node:fs";
+            import {serialise} from "./scripts/menu-sync/vendor-diff.mjs";
+            fs.writeFileSync("catalog/providers.json", serialise(JSON.parse(fs.readFileSync("candidate.json", "utf8"))));
+          '
+          generated="$(node -e 'console.log(JSON.parse(require("node:fs").readFileSync("candidate.json", "utf8")).generated || "n/a")')"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git checkout -B "$BRANCH"
+          git add catalog/providers.json
+          git commit -m "catalog: vendor the stackql.io provider catalog ($generated)" -m "$SUMMARY" -m "Proposed by menu-vendor run $RUN_URL"
+          git push --force origin "HEAD:refs/heads/$BRANCH"
+
+      - name: Open or update the PR
+        id: pr
+        if: steps.prs.outputs.action != 'none'
+        env:
+          ACTION: ${{ steps.prs.outputs.action }}
+          NUMBER: ${{ steps.prs.outputs.number }}
+          OPEN_URL: ${{ steps.prs.outputs.url }}
+        run: |
+          if [ "$ACTION" = update ]; then
+            gh pr edit "$NUMBER" --repo "$GITHUB_REPOSITORY" --title "$TITLE" --body-file body.md
+            url="$OPEN_URL"; event=updated
+          else
+            url="$(gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$BRANCH" --title "$TITLE" --body-file body.md)"
+            event=opened
+          fi
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+          echo "event=$event" >> "$GITHUB_OUTPUT"
+          echo "PR $event: $url"
+          echo "PR $event: $url" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Post the PR to Slack
+        if: steps.pr.outputs.url != ''
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_MENU_SYNC_WEBHOOK_URL }}
+          PR_URL: ${{ steps.pr.outputs.url }}
+          EVENT: ${{ steps.pr.outputs.event }}
+        run: |
+          if [ -z "$SLACK_WEBHOOK_URL" ]; then
+            echo "::warning::SLACK_MENU_SYNC_WEBHOOK_URL is not set; no Slack message"
+            exit 0
+          fi
+          node scripts/menu-sync/vendor-diff.mjs --slack diff.json --pr-url "$PR_URL" --event "$EVENT" --out slack.json
+          curl -fsS --retry 3 --retry-delay 5 -X POST -H 'Content-Type: application/json' \
+            --data @slack.json "$SLACK_WEBHOOK_URL" > /dev/null
+          echo "posted to Slack"

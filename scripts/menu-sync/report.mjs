@@ -17,13 +17,17 @@
 //   check mode: green unless a job failed, a site could not be inspected,
 //               or nothing was checked at all. Drift is reported, not red.
 //   sync mode:  green only when every site that has a result is ok or synced.
+//   Sites with status "manual" (drifted, but deployed by hand, see
+//   catalog/manual-deploys.json) never make a run red; they are listed for
+//   the operator.
 // Output "fleet_verified" is true when every site in the catalog is ok or
 // synced: the condition for promoting the candidate to last-known-good and
-// for closing the menu-sync issue. The workflow additionally requires no
+// for closing the menu-sync issue. A pending manual site keeps it false. The workflow additionally requires no
 // --only filter and no catalog_url override for the promotion.
 
 import fs from 'node:fs';
 import path from 'node:path';
+import {fileURLToPath} from 'node:url';
 import {catalogProviders, readCatalog} from './compare.mjs';
 
 const PHASE_RANK = {check: 0, canary: 1, fanout: 1};
@@ -82,6 +86,10 @@ function detailOf(r) {
   if (r.extra && r.extra.length) parts.push(`extra ${r.extra.join(', ')}`);
   if (r.missingCategories && r.missingCategories.length) parts.push(`missing categories ${r.missingCategories.join(', ')}`);
   if (r.extraCategories && r.extraCategories.length) parts.push(`extra categories ${r.extraCategories.join(', ')}`);
+  if (r.renamed && r.renamed.length) parts.push(`renamed ${r.renamed.map((x) => `${x.slug} ("${x.found}" -> "${x.expected}")`).join(', ')}`);
+  if (r.renamedCategories && r.renamedCategories.length) parts.push(`renamed categories ${r.renamedCategories.map((x) => `${x.id} ("${x.found}" -> "${x.expected}")`).join(', ')}`);
+  if (r.reordered) parts.push('order differs from the catalog');
+  if (r.status === 'manual') parts.push('deploy by hand: catalog/manual-deploys.json');
   if (r.runUrl) parts.push(`[deploy run](${r.runUrl})`);
   return parts.join('; ').replace(/\|/g, '\\|');
 }
@@ -95,6 +103,7 @@ function label(r, mode) {
     case 'synced': return 'synced';
     case 'error': return 'error';
     case 'failed': return 'FAILED';
+    case 'manual': return 'manual deploy needed';
     case 'drifted':
       if (mode === 'sync') return 'drifted, not synced';
       return r.reason === 'no-menu' ? 'no menu' : 'drifted';
@@ -118,6 +127,7 @@ export function summarise(catalog, results, {mode, jobs, runUrl}) {
     drifted: count('drifted'),
     failed: count('failed'),
     error: count('error'),
+    manual: count('manual'),
     unchecked: count('none'),
   };
   const badJobs = Object.entries(jobs).filter(([, v]) => v === 'failure' || v === 'cancelled');
@@ -130,18 +140,21 @@ export function summarise(catalog, results, {mode, jobs, runUrl}) {
     (mode === 'check' || counts.drifted === 0);
   const fleetVerified = rows.every((r) => r.status === 'ok' || r.status === 'synced');
 
+  const manualNote = counts.manual ? ` ${counts.manual} site(s) need a manual deploy: ${rows.filter((r) => r.status === 'manual').map((r) => r.site).join(', ')}.` : '';
   const headline = (() => {
     if (badJobs.length) return `Run failed: ${badJobs.map(([k, v]) => `${k} ${v}`).join(', ')}.`;
     if (checked.length === 0) return 'No site was checked.';
     if (mode === 'check') {
       if (counts.error) return `${counts.error} site(s) could not be inspected.`;
-      if (counts.drifted) return `${counts.drifted} of ${checked.length} checked site(s) serve a Providers menu out of step with the catalog (check only, nothing redeployed).`;
+      if (counts.drifted) return `${counts.drifted} of ${checked.length} checked site(s) serve a Providers menu out of step with the catalog (check only, nothing redeployed).${manualNote}`;
+      if (counts.manual) return `${counts.manual} of ${checked.length} checked site(s) are out of step with the catalog.${manualNote}`;
       return `All ${checked.length} checked site(s) match the catalog.`;
     }
     if (counts.failed) return `${counts.failed} site(s) failed to redeploy or verify; ${counts.drifted} drifted site(s) were not redeployed.`;
     if (counts.error) return `${counts.error} site(s) could not be inspected.`;
     if (counts.drifted) return `${counts.drifted} drifted site(s) were not redeployed.`;
-    if (counts.synced) return `${counts.synced} site(s) redeployed and verified; ${counts.ok} already matched.`;
+    if (counts.synced) return `${counts.synced} site(s) redeployed and verified; ${counts.ok} already matched.${manualNote}`;
+    if (counts.manual) return `Nothing to redeploy automatically; ${counts.ok} site(s) match.${manualNote}`;
     return `All ${checked.length} checked site(s) already matched the catalog; nothing redeployed.`;
   })();
 
@@ -179,9 +192,11 @@ function main() {
   output('counts', summary.counts);
 }
 
-try {
-  main();
-} catch (error) {
-  console.error(`report: ${error.message}`);
-  process.exitCode = 2;
+if (process.argv[1] && fileURLToPath(import.meta.url) === fs.realpathSync(process.argv[1])) {
+  try {
+    main();
+  } catch (error) {
+    console.error(`report: ${error.message}`);
+    process.exitCode = 2;
+  }
 }

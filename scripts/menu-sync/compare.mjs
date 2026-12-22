@@ -14,10 +14,14 @@
 // can link to other provider sites (gemeni's homepage does) and those must
 // not count as menu rows. Provider rows are the https://<slug>-provider.
 // stackql.io hrefs in that block, category rows the
-// https://stackql.io/providers#<id> anchors; both are compared as sets, so
-// order is not checked. Zero provider rows is reported as "no-menu" (a site
-// not on the shared chrome, or one built from an empty catalog) and counts
-// as drift for the redeploy decision.
+// https://stackql.io/providers#<id> anchors. Both are compared as sets
+// first (missing, extra); when the sets match, the row labels and the order
+// are compared too, so a provider or category renamed in the catalog, or a
+// reordered menu, also counts as drift (renamed, renamedCategories,
+// reordered). Icons and the deployment fields of an entry are not rendered
+// in the menu and are not compared. Zero provider rows is reported as
+// "no-menu" (a site not on the shared chrome, or one built from an empty
+// catalog) and counts as drift for the redeploy decision.
 //
 // Node 22 built-ins only: this repo has no package.json by design (README).
 
@@ -29,6 +33,10 @@ export const FETCH_TIMEOUT_MS = 20_000;
 const NAV_OPEN = /<nav\b[^>]*\bclass=["']?[^"'>]*\bnavbar\b[^>]*>/i;
 const PROVIDER_HREF = /https:\/\/([a-z0-9-]+)-provider\.stackql\.io(?=[/"'\s>])/g;
 const CATEGORY_HREF = /https:\/\/stackql\.io\/providers#([A-Za-z0-9_-]+)/g;
+// Anchors with their text, for the label and order checks.
+const PROVIDER_ROW = /<a\b[^>]*\bhref=["']?https:\/\/([a-z0-9-]+)-provider\.stackql\.io(?=[/"'\s>])[^>]*>([\s\S]*?)<\/a>/gi;
+const CATEGORY_ROW = /<a\b[^>]*\bhref=["']?https:\/\/stackql\.io\/providers#([A-Za-z0-9_-]+)[^>]*>([\s\S]*?)<\/a>/gi;
+const ENTITIES = {amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' '};
 
 // Flat provider list in catalog order (categories, then the providers of
 // each). Everything downstream (the site matrix, the canary choice, the
@@ -58,6 +66,41 @@ function matches(regex, text) {
 
 const sortedDiff = (a, b) => [...a].filter((x) => !b.has(x)).sort();
 
+// Visible text of an anchor: tags dropped, entities decoded, whitespace
+// collapsed.
+export function anchorText(inner) {
+  return inner
+    .replace(/<[^>]*>/g, '')
+    .replace(/&(#x[0-9a-f]+|#[0-9]+|[a-z]+);/gi, (m, e) => {
+      if (e[0] === '#') return String.fromCodePoint(e[1] === 'x' || e[1] === 'X' ? parseInt(e.slice(2), 16) : Number(e.slice(1)));
+      return ENTITIES[e.toLowerCase()] ?? m;
+    })
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+// Rows of one kind in document order, first occurrence of each id only.
+function rows(regex, text) {
+  const seen = new Map();
+  for (const m of text.matchAll(regex)) {
+    if (!seen.has(m[1])) seen.set(m[1], anchorText(m[2]));
+  }
+  return seen;
+}
+
+// Label and order differences between the menu's rows and the catalog's
+// entries, for ids present in both (the set comparison reports the rest).
+function labelsAndOrder(expectedEntries, found) {
+  const renamed = [];
+  for (const [id, name] of expectedEntries) {
+    if (found.has(id) && found.get(id) !== name) renamed.push({id, expected: name, found: found.get(id)});
+  }
+  const expectedOrder = expectedEntries.map(([id]) => id).filter((id) => found.has(id));
+  const foundOrder = [...found.keys()].filter((id) => expectedEntries.some(([e]) => e === id));
+  const reordered = expectedOrder.join('\n') !== foundOrder.join('\n');
+  return {renamed, reordered};
+}
+
 // Pure comparison of a page's HTML against a catalog.
 export function compareHtml(catalog, html, site) {
   const expected = new Set(catalogProviders(catalog).map((p) => p.slug));
@@ -70,6 +113,9 @@ export function compareHtml(catalog, html, site) {
     extra: [],
     missingCategories: [],
     extraCategories: [],
+    renamed: [],
+    renamedCategories: [],
+    reordered: false,
     found: 0,
     generated: catalog.generated || null,
   };
@@ -90,8 +136,25 @@ export function compareHtml(catalog, html, site) {
   if (found.size === 0) {
     return {...result, reason: 'no-menu', detail: 'navbar has no provider rows'};
   }
+  const providers = labelsAndOrder(
+    catalogProviders(catalog).map((p) => [p.slug, p.name]),
+    rows(PROVIDER_ROW, nav),
+  );
+  const categories = labelsAndOrder(
+    catalog.categories.map((c) => [c.id, c.name]),
+    rows(CATEGORY_ROW, nav),
+  );
+  result.renamed = providers.renamed.map(({id, expected, found: shown}) => ({slug: id, expected, found: shown}));
+  result.renamedCategories = categories.renamed;
+  result.reordered = providers.reordered || categories.reordered;
   const drifted =
-    result.missing.length || result.extra.length || result.missingCategories.length || result.extraCategories.length;
+    result.missing.length ||
+    result.extra.length ||
+    result.missingCategories.length ||
+    result.extraCategories.length ||
+    result.renamed.length ||
+    result.renamedCategories.length ||
+    result.reordered;
   return drifted ? result : {...result, ok: true, reason: 'ok'};
 }
 
@@ -144,6 +207,9 @@ export async function inspect(catalog, target) {
       extra: [],
       missingCategories: [],
       extraCategories: [],
+      renamed: [],
+      renamedCategories: [],
+      reordered: false,
       found: 0,
       generated: catalog.generated || null,
     };

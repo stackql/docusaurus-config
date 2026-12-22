@@ -1,0 +1,34 @@
+{
+  "about": "Sites the menu-sync workflow does not redeploy. Their builds are too large for the hosting platform's build containers, so they are built locally and the prebuilt directory is pushed with the Netlify CLI (managed builds are stopped). menu-sync checks their live menu like any other site, reports a drifted one as 'manual' instead of dispatching a build, and the vendor PR's rollout checklist carries the steps below. A site is ticked off when its live menu matches the vendored catalog.",
+  "sites": {
+    "aws": {
+      "checkout": "stackql-registry/stackql-provider-aws, branch stackql-provider",
+      "dir": "stackql_aws_provider/website",
+      "steps": [
+        "yarn install --frozen-lockfile",
+        "yarn build",
+        "npx netlify-cli deploy --prod --dir build --no-build"
+      ],
+      "docs": "stackql_aws_provider/website/README.md, Deployment"
+    },
+    "azure": {
+      "checkout": "stackql-registry/stackql-provider-azure, branch stackql-provider",
+      "dir": "stackql_azure_provider/website/azure",
+      "steps": [
+        "bash local_build.sh",
+        "bash deploy_to_netlify.sh"
+      ],
+      "docs": "stackql_azure_provider/README.md, Publishing (Netlify)"
+    },
+    "google": {
+      "checkout": "stackql-registry/stackql-provider-google, branch main (full history)",
+      "dir": "website/google",
+      "steps": [
+        "yarn install --frozen-lockfile",
+        "yarn build",
+        "npx netlify-cli deploy --prod --dir build --no-build"
+      ],
+      "docs": "README.md, the local deploy section added by PR #54"
+    }
+  }
+}
