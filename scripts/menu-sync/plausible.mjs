@@ -2,7 +2,7 @@
 // Plausibility guard for a candidate provider catalog, run before anything
 // is built or dispatched.
 //
-//   node scripts/menu-sync/plausible.mjs <candidate.json> <last-known-good.json> [--force]
+//   node scripts/menu-sync/plausible.mjs <candidate.json> <last-known-good.json> [--force | --reviewed]
 //
 // Fails (exit 1, message on stderr) unless:
 //   - the candidate is a version 1 catalog whose every provider carries what
@@ -13,12 +13,16 @@
 //     deliberate removal);
 //   - the category count has not dropped.
 // --force skips the superset rule and nothing else, for the day a provider
-// really is retired. last-known-good.json is the catalog the fleet was last
+// really is retired. --reviewed checks the shape only: the candidate is the
+// catalog vendored in this repo (catalog/providers.json), whose every change
+// came through a reviewed vendor PR that already listed any removed
+// provider or category (vendor-diff.mjs) for a person to confirm. last-known-good.json is the catalog the fleet was last
 // verified against (catalog/ in this repo, updated by the workflow after a
 // fully green run), so the comparison is always against a state that was
 // known to render correctly.
 
 import fs from 'node:fs';
+import {fileURLToPath} from 'node:url';
 import {catalogProviders, readCatalog} from './compare.mjs';
 
 const text1 = (value) => typeof value === 'string' && value.length > 0;
@@ -61,10 +65,13 @@ export function validateCatalog(catalog, label = 'candidate') {
   return problems;
 }
 
-export function plausible(candidate, lastKnownGood, {force = false} = {}) {
+export function plausible(candidate, lastKnownGood, {force = false, reviewed = false} = {}) {
   const problems = validateCatalog(candidate, 'candidate');
   if (problems.length) return {ok: false, problems};
   const have = new Set(catalogProviders(candidate).map((p) => p.slug));
+  if (reviewed) {
+    return {ok: true, problems: [], providers: have.size, categories: candidate.categories.length, note: 'reviewed vendored catalog; superset and category rules skipped'};
+  }
   if (!lastKnownGood) {
     return force
       ? {ok: true, problems: [], providers: have.size, categories: candidate.categories.length, note: 'no last-known-good catalog; superset rule skipped by --force'}
@@ -89,9 +96,10 @@ export function plausible(candidate, lastKnownGood, {force = false} = {}) {
 
 function main(argv) {
   const force = argv.includes('--force');
+  const reviewed = argv.includes('--reviewed');
   const [candidatePath, lkgPath] = argv.filter((a) => !a.startsWith('--'));
   if (!candidatePath || !lkgPath) {
-    console.error('usage: plausible.mjs <candidate.json> <last-known-good.json> [--force]');
+    console.error('usage: plausible.mjs <candidate.json> <last-known-good.json> [--force | --reviewed]');
     process.exit(1);
   }
   let candidate;
@@ -110,7 +118,7 @@ function main(argv) {
       process.exit(1);
     }
   }
-  const result = plausible(candidate, lastKnownGood, {force});
+  const result = plausible(candidate, lastKnownGood, {force, reviewed});
   if (!result.ok) {
     console.error('plausible: the candidate catalog is not plausible:');
     for (const problem of result.problems) console.error(`  - ${problem}`);
@@ -123,4 +131,6 @@ function main(argv) {
   );
 }
 
-main(process.argv.slice(2));
+if (process.argv[1] && fileURLToPath(import.meta.url) === fs.realpathSync(process.argv[1])) {
+  main(process.argv.slice(2));
+}

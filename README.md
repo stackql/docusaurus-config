@@ -24,9 +24,11 @@ the `createConfig` factory from there.
   relative `to: '/install'` would resolve against the rendering microsite,
   which has no such page.
 - Sidebars are per-site. Nothing in this repo touches them.
-- The Providers menu is generated when a site builds, from the catalog the
-  main site publishes at `https://stackql.io/providers.json`. Nothing in
-  this repo lists providers. See "Provider catalog".
+- The Providers menu is generated when a site builds, from
+  `catalog/providers.json`: a reviewed copy of the catalog the main site
+  publishes at `https://stackql.io/providers.json`, updated by PR when that
+  catalog changes. Nothing here lists providers by hand. See "Provider
+  catalog".
 
 ## What lives here
 
@@ -48,17 +50,22 @@ the `createConfig` factory from there.
   are bundled by the consumer's build and use only React, Docusaurus core
   aliases and theme-classic components, so they resolve under any
   dependency set.
-- `.github/workflows/menu-sync.yml` and `scripts/menu-sync/` - the
-  scheduled workflow that keeps the Providers menu of every deployed
-  microsite in step with the catalog, and the scripts it runs. See
-  "Propagation".
+- `.github/workflows/menu-vendor.yml`, `.github/workflows/menu-sync.yml`
+  and `scripts/menu-sync/` - the workflow that proposes each change of the
+  published catalog as a PR (with a Slack notification), the workflow that
+  rolls a merged catalog out to every deployed microsite and ticks it off
+  in that PR, and the scripts they run. See "Propagation".
 - `withStructuredData` (in `index.js`) and `scripts/structured-data/` -
   opt-in JSON-LD for a provider microsite and the script that checks a
   built or deployed site against it. Piloted on two sites. See
   "Structured data".
+- `catalog/providers.json` - the vendored provider catalog every site
+  builds its Providers menu from. Changed only by merging a vendor PR.
+- `catalog/manual-deploys.json` - the sites menu-sync cannot redeploy
+  (built locally, pushed with the Netlify CLI) and the steps for each.
 - `catalog/last-known-good.json` - the last catalog the whole fleet was
-  verified against, written by that workflow. The baseline its plausibility
-  guard compares a new catalog with, and an audit trail of catalog changes.
+  verified against, written by menu-sync. The baseline for a `catalog_url`
+  test run's plausibility guard, and an audit trail of catalog changes.
 - `README.md` - this file.
 
 Optionally (not yet added): shared static assets (`custom.css`, logos). The
@@ -414,25 +421,32 @@ category, and is generated when the consuming site builds:
    repo) as `https://stackql.io/providers.json` on every build. The plugin
    that writes it, `plugins/provider-catalog` there, documents the shape;
    the current shape is version 1.
-2. `sharedPlugin` fetches that file in its `loadContent` hook, validates it
-   and publishes it as plugin global data (`usePluginData('stackql-shared')`).
-3. `theme/NavbarItem/ProvidersDropdownNavbarItem` renders it: category rows
+2. This repo vendors a copy, `catalog/providers.json`. The menu-vendor
+   workflow proposes every change of the published catalog as a PR (see
+   "Propagation"); merging the PR is what changes the menu.
+3. `sharedPlugin` reads the vendored copy (`VENDORED_CATALOG`, resolved
+   next to `index.js`, so wherever the repo is vendored) in its
+   `loadContent` hook, validates it and publishes it as plugin global data
+   (`usePluginData('stackql-shared')`).
+4. `theme/NavbarItem/ProvidersDropdownNavbarItem` renders it: category rows
    link to the category's section of `https://stackql.io/providers`,
    provider rows to the provider microsites.
 
-Adding a provider to the main site's catalog therefore reaches every
-property on its next build after the main site deploys. Nothing in this
-repo lists providers.
+Adding a provider to the main site's catalog therefore opens a vendor PR
+here within a day (or at once, on a `catalog-updated` dispatch), and
+reaches every property after that PR is merged and menu-sync has
+redeployed the fleet.
 
-- A build that cannot fetch the catalog fails. Network errors and 5xx
-  responses are retried twice; a 4xx or a document that does not validate
-  fails at once. Same rule as the vendoring clone: fail loud, the previous
-  deploy stays live.
-- `STACKQL_PROVIDER_CATALOG` overrides the source with another URL or a
-  local file path, for an offline `yarn start` or for building against an
-  unpublished catalog (for example a local build of stackql.io served on
-  localhost). A composing site can also pass `catalogUrl` as a plugin
-  option; the environment variable wins over both.
+- A catalog that does not validate fails the build: fail loud, the previous
+  deploy stays live. The vendor workflow refuses to propose one, so this
+  only happens to a hand edit.
+- `STACKQL_PROVIDER_CATALOG` overrides the source with a URL or a local file
+  path, for building against an unpublished catalog (for example a local
+  build of stackql.io served on localhost, or `https://stackql.io/providers.json`
+  itself to preview what the next vendor PR would bring). URLs are fetched
+  with two retries on network errors and 5xx responses. A composing site can
+  also pass `catalogUrl` as a plugin option; the environment variable wins
+  over both.
 - The main site renders the same menu from its own copy of the component
   (`src/theme/NavbarItem` in the stackql.io repo). Change the two together.
 
@@ -441,18 +455,73 @@ repo lists providers.
 A shared-repo change reaches a deployed site on that site's next build, and
 sites rebuild on their own content pushes. The Providers menu is the one part
 of the chrome whose source changes without any site being touched (a provider
-added to the catalog), so `.github/workflows/menu-sync.yml` keeps it in step.
-Every day at 04:23 UTC, and on a `repository_dispatch` of type
-`catalog-updated`, it fetches the catalog, inspects the menu every microsite
-actually serves, redeploys only the sites whose menu has drifted, and verifies
-each one came back right. A synced fleet redeploys nothing.
+added to the main site's catalog), so two workflows carry that change to
+every site, with a person approving it in between.
+
+### menu-vendor: upstream change -> PR
+
+`.github/workflows/menu-vendor.yml` runs every day at 03:07 UTC, on a
+`repository_dispatch` of type `catalog-updated` (for the stackql.io deploy
+to send) and on demand. It fetches `https://stackql.io/providers.json` and
+compares it with `catalog/providers.json`, ignoring the `generated` stamp.
+When they differ:
+
+1. `detect` - `scripts/menu-sync/vendor-diff.mjs` checks the shape (a
+   catalog that fails it is never proposed and the run goes red), lists the
+   changes, and fetches the homepage of every added provider.
+2. `preflight` - clone `stackql-registry/stackql-provider-typesafe`, vendor
+   this checkout as its `.shared-config` with the candidate as its
+   `catalog/providers.json`, build it (`docusaurus build` directly, so the
+   site's prebuild does not re-vendor `main`; the build must report reading
+   the vendored file) and check the built menu with `compare.mjs`.
+3. `pr` - commit the candidate to the branch `menu-sync/vendor`, open the PR
+   (or update the open one, force-pushing the branch) and post the PR link
+   and the change list to the menu-sync-prs Slack channel (secret
+   `SLACK_MENU_SYNC_WEBHOOK_URL`; without it the PR is still opened).
+
+The PR body is a task list:
+
+- **Menu changes**, one item per change that shows in the menu (provider
+  added, removed, renamed, moved, relinked; category added, removed,
+  renamed, relinked; order). Check each one off on a redeployed site.
+  Changes that do not show in the menu (icon, `deployedBy`, `repo`,
+  `branch`) are listed without a box.
+- **Before merging**: shape, preflight, each added provider's site answering
+  (an unchecked one means the menu would link to a page that does not load
+  yet), and a box to confirm every removal is deliberate (a catalog that
+  loses entries is more often a bad publish than a retirement).
+- **Rollout**, one item per site, each carrying a
+  `<!-- menu-sync:site:<slug> -->` marker. menu-sync ticks them. The sites
+  in `catalog/manual-deploys.json` are listed separately with their local
+  build and deploy steps.
+
+One upstream catalog is proposed once: the PR body carries
+`<!-- menu-vendor:hash:<sha256> -->` (the catalog without `generated`), an
+open PR that already carries the same hash is left alone, and a PR closed
+without merging is taken as the decision not to vendor that catalog; the
+next upstream change opens a new PR. `dry_run` (and any `catalog_url`
+override) stops after the preflight with the change list in the job
+summary. GITHUB_TOKEN opens the PR, so Settings > Actions > General >
+"Allow GitHub Actions to create and approve pull requests" must stay on;
+a PR opened that way starts no other workflow, which is why the preflight
+runs in menu-vendor itself.
+
+### menu-sync: merged catalog -> every site
+
+`.github/workflows/menu-sync.yml` runs when a push to `main` changes
+`catalog/providers.json` (merging a vendor PR), every day at 04:23 UTC
+as a self-heal, and on demand. It inspects the menu every microsite
+actually serves, redeploys only the sites whose menu has drifted, and
+verifies each one came back right. A synced fleet redeploys nothing.
 
 The jobs, in order; each is a gate for the next:
 
-1. `catalog` - fetch the candidate (cache-busted), require version 1, and run
-   `scripts/menu-sync/plausible.mjs` against `catalog/last-known-good.json`:
-   every provider the baseline had must still be present and the category
-   count must not drop. A catalog that lost providers is not rolled out.
+1. `catalog` - the candidate is `catalog/providers.json`. Its shape is
+   checked (`plausible.mjs --reviewed`: the vendor PR already put any
+   removal in front of a person). A `catalog_url` test run fetches that
+   catalog instead and gets the full guard against
+   `catalog/last-known-good.json`: every provider the baseline had must
+   still be present and the category count must not drop.
 2. `preflight` - clone `stackql-registry/stackql-provider-typesafe`, vendor
    this checkout as its `.shared-config`, build it against the candidate
    (`STACKQL_PROVIDER_CATALOG`, calling `docusaurus build` directly so the
@@ -461,18 +530,30 @@ The jobs, in order; each is a gate for the next:
    stops here. This is the smoke test of `main`.
 3. `check` - `scripts/menu-sync/compare.mjs` against the live homepage of
    every site in the catalog: the provider and category rows inside the
-   navbar, as sets, against the catalog. Zero rows is `no-menu`, which
-   counts as drift. A site whose menu matches is never redeployed.
+   navbar against the catalog, as sets first, then their labels and order,
+   so a rename or a reordered menu is drift too. Zero rows is `no-menu`,
+   which counts as drift. A site whose menu matches is never redeployed. A
+   drifted site listed in `catalog/manual-deploys.json` is `manual`: it is
+   reported with its steps and never dispatched.
 4. `canary` - the first drifted GitHub Pages site (catalog order) is
    redeployed and its live menu polled until it matches.
 5. `fanout` - the remaining drifted sites, four at a time, fail-fast; each
    job verifies its own site before it is green, and the first verification
    failure stops further dispatches.
-6. `finish` - per-site table in the job summary. After a fully green run of
-   the whole fleet the candidate is committed as `catalog/last-known-good.json`
-   and the open `menu-sync` issue, if any, is closed; otherwise the issue is
-   opened or updated with the table and the run fails, which emails the last
-   person who committed the workflow file.
+6. `finish` - per-site table in the job summary. Every site that is `ok` or
+   `synced` in this run is ticked in the rollout list of the last merged
+   vendor PR, when that PR vendored the catalog this run checked
+   (`rollout-tick.mjs`; nothing is ever unticked), and the progress goes to
+   Slack. After a fully green run of the whole fleet the candidate is
+   committed as `catalog/last-known-good.json` and the open `menu-sync`
+   issue, if any, is closed; otherwise the issue is opened or updated with
+   the table and the run fails, which emails the last person who committed
+   the workflow file. A pending `manual` site does not make the run red,
+   but it keeps the fleet unverified, so last-known-good waits for it.
+
+Push and scheduled runs sync. Without both redeploy secrets they fall back
+to check (a warning on the run): the workflow still reports drift and ticks
+the sites that picked the change up on their own next build.
 
 Redeploys come from the catalog entry, nothing here lists sites:
 `deployedBy: github` dispatches the repo's `prod-web-deploy.yml` on the
@@ -488,21 +569,23 @@ Manual runs (Actions > menu-sync > Run workflow):
 
 - `mode`: `check` reports drift and redeploys nothing (the default for a
   manual run; it goes green with a drift summary); `sync` redeploys.
-  Scheduled and `repository_dispatch` runs are `sync`.
+  Push and scheduled runs are `sync` when the redeploy secrets are set.
 - `only`: comma-separated slugs to restrict the run to.
 - `force`: redeploy even when the menu already matches (the way to push a
   chrome-only change out), and skip the superset rule of the guard (the way
   to roll out a deliberate provider removal).
 - `skip_preflight`: skip job 2.
 - `catalog_url`: another catalog to run against, for testing the gates.
-  Nothing is promoted to last-known-good from such a run.
+  Nothing is promoted to last-known-good from such a run and no vendor PR
+  is ticked.
 
 The scripts run on the runner's own tools (bash, curl, gh) and Node 22
 built-ins; this repo has no `package.json` by design. Each script's header
 is its contract, and all of them run locally against the live fleet:
-`node scripts/menu-sync/check-fleet.mjs catalog/last-known-good.json --out /tmp/r`
-is the drift check, `REDEPLOY_DRY_RUN=1` makes `redeploy.sh` and
-`sync-site.sh` print what they would dispatch.
+`node scripts/menu-sync/check-fleet.mjs catalog/providers.json --out /tmp/r --manual catalog/manual-deploys.json`
+is the drift check, `node scripts/menu-sync/vendor-diff.mjs catalog/providers.json <(curl -s https://stackql.io/providers.json) --md /tmp/body.md`
+writes the PR body the next vendor run would open, and `REDEPLOY_DRY_RUN=1`
+makes `redeploy.sh` and `sync-site.sh` print what they would dispatch.
 
 Not covered: the main site and `query-library.stackql.io` consume the
 catalog too but are not catalog entries; add them as extra targets if
@@ -517,9 +600,12 @@ build behavior and in guarding `main`.
 - **Fail loud, not stale.** A failed clone stops the build. Previous successful
   deploy stays live. That is the real last-known-good - do not add a committed
   snapshot fallback.
-- **The provider catalog is fetched, not vendored,** and follows the same
-  rule: a catalog that cannot be fetched or does not validate stops the
-  build. "Provider catalog" has the override for working offline.
+- **The provider catalog is vendored, through review.** Sites build from
+  `catalog/providers.json`, so a site build has no network dependency on
+  the main site and an upstream catalog reaches the menu only through a
+  merged vendor PR (the review gate). It is the source, not a fallback: a
+  catalog that does not validate still stops the build. "Provider catalog"
+  has the override for building against another catalog.
 - **Guard `main`.** Every site tracks it unpinned, so a bad commit breaks the
   next build of every site at once. Protect the branch with PR review. The
   menu-sync workflow's preflight job builds a real microsite against every
@@ -548,5 +634,5 @@ build behavior and in guarding `main`.
    properties.
 3. Apply the same wiring to the remaining sites.
 4. Configure the menu-sync workflow's secrets (see "Propagation") so menu
-   changes go live without waiting for a content push. A chrome-only change
-   is pushed out with a `force` run.
+   changes go live without waiting for a content push, and enable it if it
+   is disabled. A chrome-only change is pushed out with a `force` run.
