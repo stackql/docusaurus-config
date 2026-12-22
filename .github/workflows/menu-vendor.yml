@@ -88,6 +88,9 @@ jobs:
       # build relies on: nothing is proposed from a broken publish.
       - name: Compare with the vendored copy
         id: diff
+        env:
+          # Keys only: vendor-diff checks a new Netlify site has a build hook.
+          NETLIFY_BUILD_HOOKS: ${{ secrets.NETLIFY_BUILD_HOOKS }}
         run: |
           node scripts/menu-sync/vendor-diff.mjs catalog/providers.json candidate.json \
             --manual catalog/manual-deploys.json --probe --md summary.md --json diff.json
@@ -211,6 +214,8 @@ jobs:
 
       - name: Write the PR body
         if: steps.prs.outputs.action != 'none'
+        env:
+          NETLIFY_BUILD_HOOKS: ${{ secrets.NETLIFY_BUILD_HOOKS }}
         run: |
           node scripts/menu-sync/vendor-diff.mjs catalog/providers.json candidate.json \
             --manual catalog/manual-deploys.json --probe --md body.md --json diff.json \

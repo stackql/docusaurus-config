@@ -175,10 +175,33 @@ export function readManual(file) {
   return JSON.parse(fs.readFileSync(file, 'utf8')).sites || {};
 }
 
+// The catalog entries menu-sync redeploys through a Netlify build hook:
+// deployedBy netlify and not deployed by hand. netlify-hooks.mjs creates
+// their hooks; redeploy.sh fails a site whose slug has none.
+export function hookSites(catalog, manual) {
+  return catalogProviders(catalog).filter((p) => p.deployedBy === 'netlify' && !manual[p.slug]);
+}
+
+// Sites that need a build hook after this catalog and did not before (a new
+// Netlify provider, or one moved to Netlify or off the manual list), each
+// with whether NETLIFY_BUILD_HOOKS already has it: true, false, or null
+// when the secret is not available to this run. Reads the secret's keys
+// only, never its URLs.
+export function newHookSites(before, after, manual, hooksJson = process.env.NETLIFY_BUILD_HOOKS) {
+  let keys = null;
+  if (hooksJson) {
+    try { keys = new Set(Object.keys(JSON.parse(hooksJson))); } catch { keys = null; }
+  }
+  const had = new Set(hookSites(before, manual).map((p) => p.slug));
+  return hookSites(after, manual)
+    .filter((p) => !had.has(p.slug))
+    .map((p) => ({slug: p.slug, href: p.href, hook: keys ? keys.has(p.slug) : null}));
+}
+
 // The PR body. Every rollout item carries SITE_MARK(slug) so menu-sync can
 // tick it, and the body carries HASH_MARK so a later run knows which
 // catalog the PR vendored.
-export function renderBody({before, after, changes, hash, manual, probes, runUrl, preflightUrl}) {
+export function renderBody({before, after, changes, hash, manual, probes, runUrl, preflightUrl, newHooks = []}) {
   const rendered = changes.filter((c) => c.rendered);
   const quiet = changes.filter((c) => !c.rendered);
   const sites = catalogProviders(after);
@@ -215,6 +238,11 @@ export function renderBody({before, after, changes, hash, manual, probes, runUrl
   }
   for (const c of changes.filter((x) => x.removal)) {
     lines.push(item(false, `Confirm the removal is deliberate: ${c.text.replace(/^Removed /, 'removed ')}. A catalog that loses entries is more often a bad publish than a retirement`));
+  }
+  for (const n of newHooks) {
+    lines.push(item(n.hook === true, n.hook === true
+      ? `\`${n.slug}\` is a new Netlify site and \`NETLIFY_BUILD_HOOKS\` has its build hook`
+      : `\`${n.slug}\` is a new Netlify site: run \`node scripts/menu-sync/netlify-hooks.mjs\` so \`NETLIFY_BUILD_HOOKS\` has its build hook, or menu-sync cannot redeploy it`));
   }
   lines.push('');
 
@@ -267,6 +295,9 @@ export function renderSlack(diff, {prUrl, event}) {
     if (!p.ok) warnings.push(`\`${slug}\` site is not live yet (${p.status ? `HTTP ${p.status}` : 'no response'})`);
   }
   for (const c of diff.changes.filter((x) => x.removal)) warnings.push(`confirm: ${slackText(c.text)}`);
+  for (const n of diff.newHookSites || []) {
+    if (n.hook !== true) warnings.push(`\`${n.slug}\` is a new Netlify site: run \`node scripts/menu-sync/netlify-hooks.mjs\` to add its build hook`);
+  }
   if (warnings.length) {
     lines.push('', '*Before merging:*');
     for (const w of warnings) lines.push(`- ${w}`);
@@ -347,6 +378,8 @@ async function main() {
   console.log(`vendor-diff: ${summary}`);
   for (const c of changes) console.log(`  ${c.rendered ? 'menu ' : 'other'} ${c.text}`);
   const sites = catalogProviders(after);
+  const newHooks = newHookSites(before, after, manual);
+  for (const n of newHooks) console.log(`  new Netlify site ${n.slug}: build hook ${n.hook === null ? 'unknown (secret not available)' : n.hook ? 'present' : 'missing'}`);
   const diff = {
     repo: process.env.GITHUB_REPOSITORY || 'stackql/docusaurus-config',
     changed,
@@ -359,10 +392,11 @@ async function main() {
     probes,
     siteCount: sites.length,
     manualSites: sites.filter((p) => manual[p.slug]).map((p) => p.slug),
+    newHookSites: newHooks,
   };
   if (args.json) fs.writeFileSync(args.json, `${JSON.stringify(diff, null, 2)}\n`);
   if (args.md) {
-    fs.writeFileSync(args.md, `${renderBody({before, after, changes, hash, manual, probes, runUrl: args.runUrl, preflightUrl: args.preflight})}\n`);
+    fs.writeFileSync(args.md, `${renderBody({before, after, changes, hash, manual, probes, runUrl: args.runUrl, preflightUrl: args.preflight, newHooks})}\n`);
   }
   output('changed', String(changed));
   output('rendered', String(rendered));
