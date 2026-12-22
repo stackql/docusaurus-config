@@ -565,6 +565,24 @@ entra-id's workflow is `deploy-website.yml`, the one exception in
 same comparison against the live site, polled every minute for up to 25
 minutes (GitHub Pages) or 45 (Netlify).
 
+`NETLIFY_BUILD_HOOKS` is written by `scripts/menu-sync/netlify-hooks.mjs`,
+run by hand with a Netlify login and gh:
+
+```sh
+node scripts/menu-sync/netlify-hooks.mjs --dry-run   # the plan, changes nothing
+node scripts/menu-sync/netlify-hooks.mjs             # create missing hooks, set the secret
+```
+
+It takes the sites from the catalog (every `deployedBy: netlify` entry not
+in `catalog/manual-deploys.json`), matches each to its Netlify site by the
+hostname of its `href`, reuses a hook titled `menu-sync` on the catalog
+branch or creates one, and replaces the secret with the complete map; hook
+URLs are never printed. Re-run it whenever the catalog gains a Netlify site:
+the vendor PR lists such a site under "Before merging", ticked when the
+secret already has its hook (menu-vendor reads the secret's keys only). A
+Netlify slug with no hook fails its redeploy in menu-sync. Hooks rather than
+a Netlify API token keep the secret to "start a build of this site".
+
 Manual runs (Actions > menu-sync > Run workflow):
 
 - `mode`: `check` reports drift and redeploys nothing (the default for a
