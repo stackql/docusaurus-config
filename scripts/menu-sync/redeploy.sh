@@ -45,15 +45,12 @@ if ! ENTRY="$(node -e '
 fi
 { IFS= read -r DEPLOYED_BY; IFS= read -r REPO; IFS= read -r BRANCH; } <<< "$ENTRY"
 
-# Which workflow file deploys a GitHub Pages site. Every site uses the
-# template's prod-web-deploy.yml except entra-id (deploy-website.yml, site
-# under stackql_entraid_provider/website). Keep this a one-entry map: if a
-# second exception appears, add an optional deployWorkflow field to the
-# catalog in stackql.io instead of growing it here.
+# The workflow file that deploys a GitHub Pages site: every site uses the
+# template's prod-web-deploy.yml (entra-id moved to it from
+# deploy-website.yml in stackql-provider-entraid#3). If a site ever needs a
+# different file, add an optional deployWorkflow field to the catalog in
+# stackql.io rather than a per-slug case here.
 WORKFLOW=prod-web-deploy.yml
-case "$SLUG" in
-  entra-id) WORKFLOW=deploy-website.yml ;;
-esac
 
 now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 epoch() { date -u -d "$1" +%s; }
