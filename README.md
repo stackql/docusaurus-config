@@ -558,9 +558,8 @@ the sites that picked the change up on their own next build.
 Redeploys come from the catalog entry, nothing here lists sites:
 `deployedBy: github` dispatches the repo's `prod-web-deploy.yml` on the
 catalog branch with `gh workflow run` and watches that run (secret
-`MICROSITE_DISPATCH_TOKEN`, Actions: write on the `stackql-registry` repos;
-entra-id's workflow is `deploy-website.yml`, the one exception in
-`redeploy.sh`); `deployedBy: netlify` POSTs the site's build hook (secret
+`MICROSITE_DISPATCH_TOKEN`, Actions: write on the `stackql-registry` repos);
+`deployedBy: netlify` POSTs the site's build hook (secret
 `NETLIFY_BUILD_HOOKS`, a JSON object slug -> hook URL). Verification is the
 same comparison against the live site, polled every minute for up to 25
 minutes (GitHub Pages) or 45 (Netlify).
