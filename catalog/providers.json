@@ -1,7 +1,7 @@
 {
   "version": 1,
   "source": "https://stackql.io/providers",
-  "generated": "2026-12-17T21:36:48.953Z",
+  "generated": "2026-12-23T22:57:17.107Z",
   "categories": [
     {
       "id": "cloud-providers",
@@ -269,11 +269,11 @@
         },
         {
           "name": "Google Gemini",
-          "slug": "gemeni",
-          "href": "https://gemeni-provider.stackql.io/",
-          "icon": "https://stackql.io/img/providers/gemeni/favicon.png",
+          "slug": "gemini",
+          "href": "https://gemini-provider.stackql.io/",
+          "icon": "https://stackql.io/img/providers/gemini/favicon.png",
           "deployedBy": "github",
-          "repo": "stackql-registry/stackql-provider-gemeni",
+          "repo": "stackql-registry/stackql-provider-gemini",
           "branch": "main"
         },
         {
